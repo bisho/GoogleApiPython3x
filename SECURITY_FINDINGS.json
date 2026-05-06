@@ -1,0 +1,71 @@
+{
+  "scan_metadata": {
+    "repository": "bisho/GoogleApiPython3x",
+    "scan_type": "at-rest-security-review",
+    "date": "2026-05-06",
+    "branch": "cursor/at-rest-security-review-1a8b"
+  },
+  "findings": [
+    {
+      "severity": "critical",
+      "location": "oauth2client/django_orm.py:40-68",
+      "description": "Arbitrary code execution via unsafe `pickle.loads()` deserialization of credential and flow data stored in Django database fields. Both `CredentialsField.to_python()` (line 45) and `FlowField.to_python()` (line 68) call `pickle.loads(base64.b64decode(value))` on raw database values without any validation or safe deserialization mechanism. Python's `pickle` module is well-documented as unsafe for untrusted data — it can execute arbitrary code during deserialization.",
+      "impact": "Full Remote Code Execution (RCE) on any server running a Django application that uses the `oauth2client.django_orm` storage backend. An attacker who can write to the database (via SQL injection elsewhere in the app, compromised DB credentials, admin access, or backup manipulation) can inject a malicious pickle payload that executes arbitrary system commands when the credential/flow field is read.",
+      "verified": true,
+      "attack_path": "1. Attacker identifies a Django application using `oauth2client.django_orm.CredentialsField` or `FlowField` for credential storage (as demonstrated in `samples/django_sample/plus/views.py:32-33`).\n2. Attacker gains write access to the Django database — via SQL injection in another part of the application, compromised admin credentials, or database backup manipulation.\n3. Attacker crafts a malicious pickle payload (e.g., using `pickle.__reduce__` to call `os.system()`) and base64-encodes it.\n4. Attacker writes the encoded payload to the credential TextField in the database.\n5. When the Django application calls `storage.get()`, Django's ORM triggers `CredentialsField.to_python()`, which calls `pickle.loads(base64.b64decode(value))` on the attacker-controlled data.\n6. The malicious payload executes arbitrary code on the server with the privileges of the web application process.",
+      "evidence": [
+        "oauth2client/django_orm.py:45 — pickle.loads(base64.b64decode(value)) in CredentialsField.to_python()",
+        "oauth2client/django_orm.py:68 — pickle.loads(base64.b64decode(value)) in FlowField.to_python()",
+        "oauth2client/django_orm.py:50 — pickle.dumps(value) in CredentialsField.get_db_prep_value()",
+        "samples/django_sample/plus/views.py:32-33 — Storage(CredentialsModel, 'id', request.user, 'credential') then storage.get() triggers the vulnerable code path"
+      ],
+      "remediation": "Replace `pickle` serialization with JSON-based serialization using the existing `Credentials.to_json()` and `Credentials.new_from_json()` methods. The `CredentialsField` should use `credentials.to_json()` for serialization and `Credentials.new_from_json()` for deserialization.\n\nExample fix for `CredentialsField`:\n```python\ndef to_python(self, value):\n    if value is None:\n        return None\n    if isinstance(value, oauth2client.client.Credentials):\n        return value\n    return oauth2client.client.Credentials.new_from_json(value)\n\ndef get_db_prep_value(self, value, connection, prepared=False):\n    if value is None:\n        return None\n    return value.to_json()\n```\n\nNote: The `Flow` class does not have `to_json()`/`from_json()` methods, so a JSON-safe serialization mechanism would need to be added for `FlowField` as well.",
+      "poc_video_notes": "A PoC video is not feasible for this at-rest scan because it requires a running Django instance with a database. The vulnerability is confirmed through static code tracing."
+    },
+    {
+      "severity": "high",
+      "location": "oauth2client/client.py:204-229",
+      "description": "Arbitrary module import and class instantiation via `Credentials.new_from_json()`. This method reads `_module` and `_class` fields from JSON input and uses `__import__()` to dynamically import the specified module, then `getattr()` to access the named class, and finally calls `.from_json()` on it. This polymorphic deserialization pattern allows an attacker who controls credential JSON content to cause the application to import arbitrary Python modules and invoke methods on arbitrary classes.",
+      "impact": "An attacker who can tamper with credential JSON stored in files, memcache, or database backends can trigger arbitrary module imports. While direct RCE requires finding a suitable 'gadget' class with a `from_json` classmethod on the Python path, the ability to import arbitrary modules is itself dangerous — module imports can have side effects, and certain standard library modules could be abused. This pattern fundamentally breaks the trust boundary for credential storage.",
+      "verified": true,
+      "attack_path": "1. Attacker identifies that credential JSON is stored in a file (`oauth2client/file.py:81`), multistore file (`oauth2client/multistore_file.py:390`), App Engine memcache (`oauth2client/appengine.py:447`), or App Engine Datastore (`oauth2client/appengine.py:283,356`).\n2. Attacker tampers with the stored JSON to set `_module` to an attacker-chosen Python module and `_class` to a class within that module.\n3. When the application reads the credential via any storage backend, `Credentials.new_from_json(content)` is called.\n4. The method executes `m = __import__(module)` with the attacker-controlled module name, then `kls = getattr(m, data['_class'])`, then `from_json = getattr(kls, 'from_json')`, and finally `return from_json(s)`.\n5. If a suitable gadget class exists on the Python path with a `from_json` method that has exploitable side effects, this leads to code execution.",
+      "evidence": [
+        "oauth2client/client.py:216-229 — Credentials.new_from_json() with __import__(module) and getattr(m, data['_class'])",
+        "oauth2client/file.py:81 — credentials = Credentials.new_from_json(content) from file",
+        "oauth2client/multistore_file.py:390 — credential = Credentials.new_from_json(...) from multistore JSON file",
+        "oauth2client/appengine.py:447 — credentials = Credentials.new_from_json(json) from memcache",
+        "oauth2client/appengine.py:283 — credentials = Credentials.new_from_json(value) from Datastore"
+      ],
+      "remediation": "Replace the dynamic `__import__` pattern with an explicit allowlist of known credential classes:\n```python\n_CREDENTIAL_CLASSES = {\n    'OAuth2Credentials': OAuth2Credentials,\n    'AccessTokenCredentials': AccessTokenCredentials,\n    'SignedJwtAssertionCredentials': SignedJwtAssertionCredentials,\n}\n\n@classmethod\ndef new_from_json(cls, s):\n    data = simplejson.loads(s)\n    class_name = data.get('_class')\n    kls = _CREDENTIAL_CLASSES.get(class_name)\n    if kls is None:\n        raise ValueError('Unknown credential class: %s' % class_name)\n    return kls.from_json(s)\n```",
+      "poc_video_notes": "A PoC video is not feasible because exploitation requires tampering with stored credentials and finding a suitable gadget class. The vulnerability is confirmed through static code tracing."
+    },
+    {
+      "severity": "high",
+      "location": "oauth2client/appengine.py:206-214",
+      "description": "Arbitrary code execution via unsafe `pickle.loads()` deserialization of Flow objects stored in App Engine Datastore. The `FlowProperty.make_value_from_datastore()` method calls `pickle.loads(value)` directly on data read from App Engine's Datastore without any validation. Flow objects are written as `pickle.dumps(flow)` blobs. Python pickle deserialization can execute arbitrary code.",
+      "impact": "Remote Code Execution on App Engine instances. An attacker who can write to the App Engine Datastore (via application-level vulnerabilities, admin console access, or cross-app Datastore access in multi-tenant environments) can inject malicious pickle payloads that execute arbitrary code when Flow objects are loaded.",
+      "verified": true,
+      "attack_path": "1. App Engine application uses `FlowProperty` to store OAuth2 flow state in Datastore (used by `OAuth2Decorator` and related handlers).\n2. Attacker gains write access to App Engine Datastore entries containing Flow blobs — via application-level vulnerability, admin console access, or multi-tenant Datastore sharing.\n3. Attacker replaces the blob value with a crafted pickle payload containing a `__reduce__` method that calls `os.system()` or similar.\n4. When the application reads the Flow property from Datastore, `FlowProperty.make_value_from_datastore()` calls `pickle.loads(value)`.\n5. The malicious pickle executes arbitrary code on the App Engine instance.",
+      "evidence": [
+        "oauth2client/appengine.py:208 — return db.Blob(pickle.dumps(flow)) writes pickle to Datastore",
+        "oauth2client/appengine.py:212-214 — return pickle.loads(value) reads and deserializes pickle from Datastore"
+      ],
+      "remediation": "Replace pickle serialization of Flow objects with JSON-based serialization. Add `to_json()` and `from_json()` methods to the `Flow` class and its subclasses (`OAuth2WebServerFlow`), and use those for Datastore storage instead of pickle.\n\nAs an interim mitigation, consider using `pickle.loads()` with a restricted `Unpickler` that only allows loading known safe classes.",
+      "poc_video_notes": "A PoC video is not feasible because it requires a running App Engine environment with Datastore access. The vulnerability is confirmed through static code tracing."
+    },
+    {
+      "severity": "high",
+      "location": "apiclient/http.py:236-253",
+      "description": "Arbitrary module import and class instantiation via `MediaUpload.new_from_json()`. Identical pattern to `Credentials.new_from_json()` — reads `_module` and `_class` from JSON input and uses `__import__()` and `getattr()` to dynamically load and instantiate arbitrary classes. This is called from `HttpRequest.from_json()` (line 923) when deserializing resumable upload state.",
+      "impact": "An attacker who can tamper with serialized `HttpRequest` JSON (containing resumable upload state) can trigger arbitrary module imports and potentially code execution. The `HttpRequest.from_json()` method at line 921-932 deserializes the `resumable` field using this unsafe pattern.",
+      "verified": true,
+      "attack_path": "1. Application serializes `HttpRequest` objects to JSON for later resumption (via `HttpRequest.to_json()` at line 906).\n2. Attacker tampers with the stored JSON to modify the `resumable` field, injecting a crafted `_module` and `_class`.\n3. When the application calls `HttpRequest.from_json(s, http, postproc)` (line 918), it calls `MediaUpload.new_from_json(d['resumable'])` (line 923).\n4. `MediaUpload.new_from_json()` executes `__import__(module)` and `getattr(m, data['_class'])` with attacker-controlled values.\n5. If a suitable gadget class exists, this leads to code execution.",
+      "evidence": [
+        "apiclient/http.py:247-252 — MediaUpload.new_from_json() with __import__(module) and getattr(m, data['_class'])",
+        "apiclient/http.py:921-923 — HttpRequest.from_json() calls MediaUpload.new_from_json(d['resumable'])"
+      ],
+      "remediation": "Apply the same allowlist-based fix as recommended for `Credentials.new_from_json()`. Replace `__import__` with an explicit mapping of known `MediaUpload` subclasses:\n```python\n_MEDIA_UPLOAD_CLASSES = {\n    'MediaFileUpload': MediaFileUpload,\n    'MediaInMemoryUpload': MediaInMemoryUpload,\n}\n```",
+      "poc_video_notes": "A PoC video is not feasible because exploitation requires tampering with serialized request state. The vulnerability is confirmed through static code tracing."
+    }
+  ]
+}
