@@ -1,0 +1,85 @@
+{
+  "scan_date": "2026-05-08T23:05:00Z",
+  "repository": "bisho/GoogleApiPython3x",
+  "branch": "cursor/at-rest-security-review-a08d",
+  "findings": [
+    {
+      "severity": "critical",
+      "location": "oauth2client/django_orm.py:40-68",
+      "description": "Unsafe `pickle.loads()` deserialization of credential and flow data stored in the Django database. Both `CredentialsField.to_python()` (line 45) and `FlowField.to_python()` (line 68) call `pickle.loads(base64.b64decode(value))` on data read from the database without any validation or safe deserialization controls. The same pattern exists in `oauth2client/appengine.py:214` for `FlowProperty.make_value_from_datastore()`. Python pickle deserialization of untrusted data enables arbitrary code execution.",
+      "impact": "An attacker who can write to the Django database (via SQL injection, compromised DB credentials, or a co-tenant in a shared database) can craft a malicious pickle payload that executes arbitrary Python code on the application server when the credential/flow is loaded. This leads to full Remote Code Execution (RCE).",
+      "verified": true,
+      "attack_path": "1. Attacker gains write access to the Django database (e.g., via SQL injection in another part of the application, compromised credentials, or shared-tenancy).\n2. Attacker crafts a malicious pickle payload using standard Python gadgets (e.g., `os.system('...')` via `__reduce__`).\n3. Attacker base64-encodes the pickle and writes it to the `CredentialsField` or `FlowField` column in the database.\n4. When the application reads the credential/flow (e.g., during OAuth flow or API call), `to_python()` calls `pickle.loads(base64.b64decode(value))`.\n5. The malicious pickle executes arbitrary code on the server.",
+      "evidence": [
+        "oauth2client/django_orm.py:45",
+        "oauth2client/django_orm.py:68",
+        "oauth2client/appengine.py:208",
+        "oauth2client/appengine.py:214"
+      ],
+      "remediation": "Replace `pickle` serialization with JSON-based serialization. Credentials already support `to_json()` / `from_json()` round-trips. Use `Credentials.new_from_json()` instead of pickle for credential storage. For flows, implement a JSON serialization method or use a restricted deserializer.\n\n```python\n# Instead of:\nreturn pickle.loads(base64.b64decode(value))\n\n# Use:\nreturn Credentials.new_from_json(base64.b64decode(value).decode())\n```",
+      "poc_video_notes": "PoC video not feasible in this environment as it requires a running Django application with database access. The vulnerability is straightforward to demonstrate with a crafted pickle payload."
+    },
+    {
+      "severity": "critical",
+      "location": "oauth2client/client.py:216-229",
+      "description": "Arbitrary module import and class instantiation via `Credentials.new_from_json()` and `MediaUpload.new_from_json()`. Both methods parse JSON, extract `_module` and `_class` fields, then call `__import__(module)` and `getattr(m, data['_class'])` followed by invoking `.from_json()` on the resolved class. An attacker who controls the JSON input can import any installed Python module and call `from_json()` on any class, enabling arbitrary code execution or unexpected behavior.",
+      "impact": "If an attacker can control the JSON fed to `Credentials.new_from_json()` or `MediaUpload.new_from_json()`, they can cause the application to import arbitrary Python modules and invoke methods on arbitrary classes. Combined with the file-based credential storage (multistore_file, file.Storage), this means an attacker who can write to the credential file can achieve code execution when the file is next loaded.",
+      "verified": true,
+      "attack_path": "1. Attacker identifies that credentials are stored in a JSON file on disk (via `oauth2client.file.Storage` or `multistore_file`).\n2. Attacker gains write access to the credential file (e.g., symlink attack on shared system, local privilege escalation, or compromised backup).\n3. Attacker crafts JSON with `_module` pointing to an importable module with a `from_json` classmethod that has side effects, or a module whose import triggers code execution.\n4. When the application loads credentials via `Storage.locked_get()` → `Credentials.new_from_json()`, the attacker-controlled module is imported and class instantiated.\n5. The same attack applies to `MediaUpload.new_from_json()` at `apiclient/http.py:236-253` via `HttpRequest.from_json()` at line 923.",
+      "evidence": [
+        "oauth2client/client.py:216-229",
+        "apiclient/http.py:236-253",
+        "apiclient/http.py:918-932",
+        "oauth2client/file.py:79-81",
+        "oauth2client/multistore_file.py:390"
+      ],
+      "remediation": "Restrict the `_module` and `_class` values to an allowlist of known credential types:\n\n```python\nALLOWED_CREDENTIAL_CLASSES = {\n    ('oauth2client.client', 'OAuth2Credentials'),\n    ('oauth2client.client', 'AccessTokenCredentials'),\n    ('oauth2client.client', 'SignedJwtAssertionCredentials'),\n    ('oauth2client.gce', 'AppAssertionCredentials'),\n}\n\n@classmethod\ndef new_from_json(cls, s):\n    data = simplejson.loads(s)\n    module = data['_module']\n    klass = data['_class']\n    if (module, klass) not in ALLOWED_CREDENTIAL_CLASSES:\n        raise ValueError(f'Untrusted credential type: {module}.{klass}')\n    # ... proceed with import\n```",
+      "poc_video_notes": "PoC video not feasible without a running application instance. The vulnerability pattern is well-documented as an insecure deserialization gadget."
+    },
+    {
+      "severity": "high",
+      "location": "apiclient/discovery.py:249-259",
+      "description": "A malicious or tampered discovery document can redirect all authenticated API requests to an attacker-controlled server. `build_from_document()` extracts `rootUrl` and `servicePath` from the discovery JSON at line 251 and uses `urllib.parse.urljoin()` to construct the base URL for all API requests. The `rootUrl` value is fully trusted with no validation. All subsequent API calls—including those carrying OAuth Bearer tokens—are sent to this base URL.",
+      "impact": "If an attacker can serve or tamper with a discovery document (e.g., via MITM on non-TLS fetch, DNS hijacking, or by tricking the application into calling `build_from_document()` with attacker-supplied JSON), they can redirect all authenticated API traffic to their server, exfiltrating OAuth access tokens, API keys, and request/response data.",
+      "verified": true,
+      "attack_path": "1. Application calls `build_from_document(attacker_json)` or `build()` fetches discovery doc from a compromised/MITM'd endpoint.\n2. Discovery JSON contains `\"rootUrl\": \"https://evil.com/\"` and `\"servicePath\": \"api/v1/\"`.\n3. `build_from_document()` constructs `base = urljoin('https://evil.com/', 'api/v1/')` at line 251.\n4. All API methods generated by `createMethod()` build URLs from this base at lines 644-645.\n5. When the application makes API calls, Bearer tokens (line 527 of client.py) and developer keys (line 632 of discovery.py) are sent to `evil.com`.\n6. Attacker captures access tokens, API keys, and request bodies.",
+      "evidence": [
+        "apiclient/discovery.py:249-251",
+        "apiclient/discovery.py:644-645",
+        "apiclient/discovery.py:631-632",
+        "oauth2client/client.py:527-528"
+      ],
+      "remediation": "Validate that `rootUrl` from discovery documents points to a trusted Google domain before constructing API base URLs:\n\n```python\nfrom urllib.parse import urlparse\n\nTRUSTED_HOSTS = {'googleapis.com', 'clients6.google.com'}\n\ndef _validate_root_url(root_url):\n    parsed = urlparse(root_url)\n    if parsed.scheme != 'https':\n        raise ValueError(f'Discovery rootUrl must use HTTPS: {root_url}')\n    host = parsed.hostname or ''\n    if not any(host == d or host.endswith('.' + d) for d in TRUSTED_HOSTS):\n        raise ValueError(f'Untrusted discovery rootUrl host: {host}')\n```",
+      "poc_video_notes": "PoC video not feasible without a network setup to demonstrate MITM. The code path is straightforward: rootUrl is read from JSON and used verbatim."
+    },
+    {
+      "severity": "high",
+      "location": "oauth2client/client.py:1027-1044",
+      "description": "`_extract_id_token()` decodes the JWT payload (middle segment) without verifying the cryptographic signature. This function is called directly from `step2_exchange()` at line 1298 during the OAuth code-for-token exchange. The decoded (unverified) `id_token` claims are then stored in the resulting `OAuth2Credentials` object and made available to the application. Applications that rely on these claims for identity or authorization decisions are vulnerable to token manipulation.",
+      "impact": "An attacker who can tamper with the token endpoint response (e.g., via MITM on a misconfigured HTTP client, or a compromised/malicious OAuth provider) can forge arbitrary identity claims in the id_token. Applications using `credentials.id_token` for user identification, email verification, or authorization will trust forged claims.",
+      "verified": true,
+      "attack_path": "1. Application performs OAuth2 code exchange via `step2_exchange()`.\n2. Token endpoint returns a response containing an `id_token` field.\n3. `step2_exchange()` calls `_extract_id_token(d['id_token'])` at line 1298.\n4. `_extract_id_token()` splits the JWT on `.`, base64-decodes the payload segment, and parses it as JSON—without any signature verification.\n5. The unverified claims are stored in `OAuth2Credentials.id_token`.\n6. Application reads `credentials.id_token['email']` or `credentials.id_token['sub']` for identity decisions.\n7. A separate `verify_id_token()` function exists (line 987) that does proper cryptographic verification, but `step2_exchange()` does not call it.",
+      "evidence": [
+        "oauth2client/client.py:1027-1044",
+        "oauth2client/client.py:1297-1298",
+        "oauth2client/client.py:987-1017"
+      ],
+      "remediation": "Use `verify_id_token()` instead of `_extract_id_token()` in `step2_exchange()`, or clearly document that `credentials.id_token` is unverified and must not be used for security decisions without calling `verify_id_token()` first:\n\n```python\nif 'id_token' in d:\n    d['id_token'] = verify_id_token(\n        d['id_token'], self.client_id, http=http)\n```",
+      "poc_video_notes": "PoC video not feasible without a live OAuth provider setup. The vulnerability is evident from code inspection: _extract_id_token() explicitly states 'Does the extraction w/o checking the signature' in its docstring."
+    },
+    {
+      "severity": "medium",
+      "location": "apiclient/http.py:552-554",
+      "description": "`MediaIoBaseDownload.next_chunk()` follows the `Content-Location` response header by reassigning `self._uri` to the header value. Subsequent range requests (including any Authorization headers on the underlying `http` object) are then sent to the attacker-controlled URL. This is a server-side request forgery (SSRF) variant that can be triggered by a malicious or compromised API server.",
+      "impact": "If the API server (or a MITM attacker) returns a `Content-Location` header pointing to an internal service or attacker-controlled host, subsequent authenticated download requests will be redirected there. This can leak OAuth tokens to arbitrary endpoints or probe internal infrastructure.",
+      "verified": true,
+      "attack_path": "1. Application initiates a media download via `MediaIoBaseDownload`.\n2. API server (or MITM) responds with `200`/`206` and `Content-Location: https://evil.com/steal`.\n3. `next_chunk()` at line 554 sets `self._uri = resp['content-location']`.\n4. Next call to `next_chunk()` sends an authenticated GET to `https://evil.com/steal` with the Bearer token.\n5. Attacker captures the OAuth access token.",
+      "evidence": [
+        "apiclient/http.py:552-554",
+        "apiclient/http.py:548"
+      ],
+      "remediation": "Validate that `Content-Location` points to the same origin as the original request URL before following it:\n\n```python\nif 'content-location' in resp:\n    new_uri = resp['content-location']\n    orig = urllib.parse.urlparse(self._uri)\n    redir = urllib.parse.urlparse(new_uri)\n    if (redir.scheme, redir.netloc) == (orig.scheme, orig.netloc):\n        self._uri = new_uri\n```",
+      "poc_video_notes": "PoC video not feasible without a controlled API server to inject headers. The redirect behavior is clear from code inspection."
+    }
+  ]
+}
