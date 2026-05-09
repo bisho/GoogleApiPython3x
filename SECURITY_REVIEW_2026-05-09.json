@@ -1,0 +1,57 @@
+{
+  "scan_metadata": {
+    "repository": "google-api-python-client",
+    "scan_type": "at-rest-security-review",
+    "date": "2026-05-09",
+    "branch": "cursor/at-rest-security-review-f38b"
+  },
+  "findings": [
+    {
+      "severity": "critical",
+      "location": "oauth2client/client.py:216-229, apiclient/http.py:247-253",
+      "description": "Arbitrary Code Execution via Unsafe Dynamic Import in `new_from_json()`. Both `Credentials.new_from_json()` and `MediaUpload.new_from_json()` deserialize JSON and use attacker-controlled `_module` and `_class` fields to dynamically import arbitrary Python modules via `__import__()` and call `getattr()` on them, with zero validation or allowlisting.",
+      "impact": "An attacker who can tamper with stored credential data (file, database, memcache, or datastore) achieves full arbitrary code execution in the context of the application when credentials are next loaded. This can lead to complete system compromise, data exfiltration, or lateral movement.",
+      "verified": true,
+      "attack_path": "1. Attacker identifies where credentials are stored (e.g., `name.dat` file via `oauth2client/file.py`, multi-credential JSON via `multistore_file.py`, or App Engine datastore/memcache via `appengine.py`).\n2. Attacker writes a malicious JSON payload to the credential store containing `{\"_module\": \"os\", \"_class\": \"system\", ...}` or references any importable module with a callable `from_json` classmethod.\n3. Application calls `Storage.get()` which invokes `Credentials.new_from_json(content)` at `file.py:81`, `multistore_file.py:390`, or `appengine.py:283`.\n4. `new_from_json` calls `__import__(data['_module'])` then `getattr(m, data['_class'])` — importing and accessing any module/attribute the attacker specifies.\n5. The attacker's chosen class's `from_json()` method is invoked with the full attacker-controlled JSON string, achieving code execution.",
+      "evidence": [
+        "oauth2client/client.py:218-229 (__import__ with unvalidated _module from JSON)",
+        "apiclient/http.py:249-253 (__import__ with unvalidated _module from JSON)",
+        "oauth2client/file.py:81 (Credentials.new_from_json called with file content)",
+        "oauth2client/multistore_file.py:390 (Credentials.new_from_json called with file content)",
+        "oauth2client/appengine.py:283 (Credentials.new_from_json called with datastore content)"
+      ],
+      "remediation": "Implement an allowlist of permitted module/class combinations that can be deserialized. For example:\n\n```python\n_ALLOWED_CREDENTIAL_CLASSES = {\n    ('oauth2client.client', 'OAuth2Credentials'),\n    ('oauth2client.client', 'AccessTokenCredentials'),\n    ('oauth2client.client', 'SignedJwtAssertionCredentials'),\n    ('oauth2client.appengine', 'AppAssertionCredentials'),\n}\n\n@classmethod\ndef new_from_json(cls, s):\n    data = simplejson.loads(s)\n    module = data['_module']\n    klass = data['_class']\n    if (module, klass) not in _ALLOWED_CREDENTIAL_CLASSES:\n        raise ValueError(f'Untrusted credential class: {module}.{klass}')\n    # ... proceed with import\n```",
+      "poc_video_notes": "PoC video not feasible for this library-level vulnerability as it requires a specific application context. The vulnerability is demonstrated through code tracing: the __import__ call at client.py:220-226 directly uses the _module value from parsed JSON without any validation."
+    },
+    {
+      "severity": "high",
+      "location": "oauth2client/django_orm.py:45,68 and oauth2client/appengine.py:214",
+      "description": "Unsafe Pickle Deserialization leading to Remote Code Execution. The Django ORM credential/flow fields and App Engine FlowProperty use `pickle.loads()` to deserialize data from database storage without any integrity verification or safety measures.",
+      "impact": "An attacker who can write to the Django database (e.g., via SQL injection in another part of the application, compromised DB credentials, or insider access) can insert a crafted pickle payload that executes arbitrary code when the credential/flow is loaded from the database.",
+      "verified": true,
+      "attack_path": "1. Attacker gains write access to the Django database (via SQL injection, leaked credentials, or other means).\n2. Attacker crafts a malicious pickle payload (e.g., using `__reduce__` to call `os.system`) and base64-encodes it.\n3. Attacker writes the payload to the `CredentialsField` or `FlowField` column in the relevant Django model table.\n4. When the application loads the credential via Django ORM, `CredentialsField.to_python()` at `django_orm.py:45` calls `pickle.loads(base64.b64decode(value))`.\n5. The pickle deserialization triggers the attacker's payload, achieving arbitrary code execution in the application's context.\n\nSame pattern applies to `FlowField.to_python()` at line 68 and `FlowProperty.make_value_from_datastore()` in `appengine.py:214`.",
+      "evidence": [
+        "oauth2client/django_orm.py:45 (pickle.loads(base64.b64decode(value)) in CredentialsField.to_python)",
+        "oauth2client/django_orm.py:68 (pickle.loads(base64.b64decode(value)) in FlowField.to_python)",
+        "oauth2client/appengine.py:214 (pickle.loads(value) in FlowProperty.make_value_from_datastore)"
+      ],
+      "remediation": "Replace pickle serialization with JSON-based serialization using the existing `to_json()`/`from_json()` pattern already used by the `Credentials` class. For the Django fields:\n\n```python\nclass CredentialsField(models.Field, metaclass=models.SubfieldBase):\n    def to_python(self, value):\n        if value is None:\n            return None\n        if isinstance(value, oauth2client.client.Credentials):\n            return value\n        return Credentials.new_from_json(value)  # Use JSON, not pickle\n\n    def get_db_prep_value(self, value, connection, prepared=False):\n        if value is None:\n            return None\n        return value.to_json()  # Use JSON, not pickle\n```\n\nFor Flow objects that don't have JSON serialization, implement a `to_json()`/`from_json()` pair or use a signing mechanism (HMAC) to verify integrity before unpickling.",
+      "poc_video_notes": "PoC video not feasible as this requires a running Django application with database access. The vulnerability is trivially confirmed by reading django_orm.py:45 which calls pickle.loads() on database content with no validation."
+    },
+    {
+      "severity": "medium",
+      "location": "oauth2client/xsrfutil.py:55",
+      "description": "XSRF Token Generation Uses HMAC with Default MD5 Algorithm. The `generate_token()` function calls `hmac.new(key.encode())` without specifying a digest algorithm, which defaults to MD5. Additionally, in Python 3.8+, this will raise a deprecation warning or TypeError since `digestmod` became required.",
+      "impact": "While HMAC-MD5 is not trivially broken for authentication purposes, using a deprecated hash function weakens the security posture. On newer Python 3.x runtimes, this code will fail entirely, breaking XSRF protection for App Engine OAuth flows. An attacker who can exploit the broken XSRF protection could perform cross-site request forgery against the OAuth callback endpoint.",
+      "verified": true,
+      "attack_path": "1. Application runs on Python 3.8+ where `hmac.new()` without `digestmod` raises TypeError.\n2. XSRF token generation fails, causing `_build_state_value()` in `appengine.py:522` to crash.\n3. If the application handles this error by skipping XSRF validation (common error-handling anti-pattern), the OAuth callback at `appengine.py:857` becomes vulnerable to CSRF attacks.\n4. Alternatively, on older Python versions where MD5 is used: while not directly exploitable today, this represents a cryptographic weakness that could be exploited if MD5 collision attacks advance.\n5. In both cases, the `_parse_state_value()` function validates the XSRF token during OAuth callback, protecting against CSRF on the authorization flow.",
+      "evidence": [
+        "oauth2client/xsrfutil.py:55 (hmac.new(key.encode()) with no digestmod parameter)",
+        "oauth2client/appengine.py:522 (_build_state_value calls xsrfutil.generate_token)",
+        "oauth2client/appengine.py:543 (_parse_state_value calls xsrfutil.validate_token)"
+      ],
+      "remediation": "Specify a strong hash algorithm explicitly:\n\n```python\nimport hashlib\n\ndef generate_token(key, user_id, action_id=\"\", when=None):\n    when = when or int(time.time())\n    digester = hmac.new(key.encode(), digestmod=hashlib.sha256)\n    digester.update(str(user_id).encode())\n    digester.update(DELIMITER.encode())\n    digester.update(action_id.encode())\n    digester.update(DELIMITER.encode())\n    digester.update(str(when).encode())\n    # ...\n```",
+      "poc_video_notes": "PoC video not feasible as this requires a running App Engine application. The issue is confirmed by code inspection showing hmac.new() called without digestmod parameter."
+    }
+  ]
+}
