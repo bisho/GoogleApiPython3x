@@ -1,0 +1,74 @@
+{
+  "scan_date": "2026-05-11",
+  "repository": "bisho/GoogleApiPython3x",
+  "scan_type": "at-rest-cron",
+  "findings": [
+    {
+      "severity": "critical",
+      "location": "oauth2client/client.py:216-229",
+      "description": "**Arbitrary module import via `Credentials.new_from_json()`** — The `new_from_json()` class method parses attacker-controlled JSON and uses the `_module` and `_class` fields to dynamically `__import__()` an arbitrary Python module and call `getattr()` to access any class on it. There is no allowlist or validation of which modules/classes are permitted. An identical pattern exists in `apiclient/http.py:247-253` for `MediaUpload.new_from_json()`.",
+      "impact": "An attacker who can influence the JSON content read by `new_from_json()` — via a tampered credential file, a compromised datastore record, or a man-in-the-middle on the credential file path — can cause the application to import any installed Python module and invoke any callable reachable via `getattr`. This can lead to **arbitrary code execution** if any reachable module's class has dangerous side-effects in `from_json()`, `__init__()`, or related methods.",
+      "verified": true,
+      "attack_path": "1. Attacker identifies an application using `oauth2client` file-based credential storage (`oauth2client/file.py`) or the multistore file backend (`oauth2client/multistore_file.py`).\n2. Attacker gains write access to the credential JSON file (e.g. via a shared filesystem, symlink race despite the symlink check, or compromised backup).\n3. Attacker modifies the `_module` and `_class` fields in the JSON to point to a dangerous module/class (e.g. `os`, `subprocess`, or any importable module with exploitable `from_json` or attribute access).\n4. When the application calls `Storage.locked_get()` → `Credentials.new_from_json(content)` (file.py:81), the attacker-controlled module is imported and the attacker-controlled class is accessed via `getattr()`.\n5. If the targeted class has a `from_json()` method that triggers side effects, or if `getattr` resolves to a callable that the attacker can chain, code execution is achieved.",
+      "evidence": [
+        "oauth2client/client.py:218-229",
+        "apiclient/http.py:247-253",
+        "oauth2client/file.py:81",
+        "oauth2client/multistore_file.py:390",
+        "oauth2client/appengine.py:283",
+        "oauth2client/keyring_storage.py:87"
+      ],
+      "remediation": "Add an allowlist of permitted module/class pairs in `new_from_json()`. For example:\n\n```python\nALLOWED_CREDENTIAL_CLASSES = {\n    ('oauth2client.client', 'OAuth2Credentials'),\n    ('oauth2client.client', 'SignedJwtAssertionCredentials'),\n    ('oauth2client.client', 'AccessTokenCredentials'),\n    ('oauth2client.appengine', 'AppAssertionCredentials'),\n    ('oauth2client.gce', 'AppAssertionCredentials'),\n}\n\n@classmethod\ndef new_from_json(cls, s):\n    data = simplejson.loads(s)\n    module = data['_module']\n    klass = data['_class']\n    if (module, klass) not in ALLOWED_CREDENTIAL_CLASSES:\n        raise ValueError(f'Untrusted credential class: {module}.{klass}')\n    # ... proceed with import\n```\n\nApply the same pattern to `MediaUpload.new_from_json()` in `apiclient/http.py`.",
+      "poc_video_notes": "PoC video not feasible for a library-level deserialization gadget — exploitation depends on the consuming application's deployment context (file permissions, datastore access). A unit-test PoC demonstrating the arbitrary import can be written but would not constitute a video demonstration."
+    },
+    {
+      "severity": "high",
+      "location": "oauth2client/django_orm.py:40-50,63-73",
+      "description": "**Unsafe `pickle.loads()` deserialization of database-stored credentials and flows** — The `CredentialsField.to_python()` and `FlowField.to_python()` methods call `pickle.loads(base64.b64decode(value))` on data retrieved from the Django ORM database. Python pickle is fundamentally unsafe for untrusted data — a crafted pickle payload can execute arbitrary code during deserialization. The same pattern exists in `oauth2client/appengine.py:214` for App Engine's `FlowProperty`.",
+      "impact": "An attacker with write access to the database (via SQL injection elsewhere in the Django app, a compromised admin account, or direct DB access) can store a malicious pickle payload in the credentials/flow column. When Django reads the model instance, `to_python()` is automatically called, triggering `pickle.loads()` and executing arbitrary code in the application process with the application's privileges.",
+      "verified": true,
+      "attack_path": "1. Attacker gains ability to write to the Django database — via SQL injection in another part of the app, compromised DB credentials, or admin panel access.\n2. Attacker crafts a malicious pickle payload (e.g. using `__reduce__` to call `os.system('...')`) and base64-encodes it.\n3. Attacker inserts or updates a row in the `CredentialsModel` table, setting the credential column to the malicious base64-encoded pickle.\n4. When the Django application reads this model (e.g. during `Storage.locked_get()` at `django_orm.py:108-110`), Django's ORM calls `CredentialsField.to_python()` at line 45.\n5. `pickle.loads(base64.b64decode(value))` executes the attacker's payload → **Remote Code Execution**.",
+      "evidence": [
+        "oauth2client/django_orm.py:45",
+        "oauth2client/django_orm.py:68",
+        "oauth2client/django_orm.py:108-110",
+        "oauth2client/appengine.py:208",
+        "oauth2client/appengine.py:214"
+      ],
+      "remediation": "Replace pickle serialization with JSON-based serialization using the existing `to_json()` / `from_json()` methods that are already available on `Credentials` and `Flow` objects:\n\n```python\nclass CredentialsField(models.Field):\n    def to_python(self, value):\n        if value is None:\n            return None\n        if isinstance(value, oauth2client.client.Credentials):\n            return value\n        return oauth2client.client.Credentials.new_from_json(value)\n\n    def get_db_prep_value(self, value, connection, prepared=False):\n        if value is None:\n            return None\n        return value.to_json()\n```\n\nNote: this change requires a data migration for existing deployments.",
+      "poc_video_notes": "PoC video not generated — constructing a malicious pickle is straightforward (e.g. `pickle.dumps(type('X', (), {'__reduce__': lambda self: (os.system, ('id',))})()`)) but running it requires a live Django environment with database access."
+    },
+    {
+      "severity": "medium",
+      "location": "oauth2client/xsrfutil.py:55",
+      "description": "**XSRF token generation uses HMAC-MD5 (weak default)** — `hmac.new(key.encode())` on line 55 defaults to MD5 as the digest algorithm because no `digestmod` parameter is specified. MD5 is cryptographically broken for collision resistance. While HMAC-MD5 is not directly vulnerable to the same attacks as raw MD5 hashing, using MD5 violates modern cryptographic best practices and may not meet compliance requirements (e.g. FIPS 140-2).",
+      "impact": "The XSRF tokens generated by `xsrfutil.generate_token()` use HMAC-MD5, which is weaker than recommended alternatives (HMAC-SHA256). This is used in the App Engine OAuth decorator (`appengine.py:522-524`) and the Django sample (`samples/django_sample/plus/views.py:35-36, 55-56`) for state parameter validation. While a practical HMAC-MD5 forgery is unlikely today, using a deprecated algorithm weakens the security posture and may fail security audits.",
+      "verified": true,
+      "attack_path": "1. An OAuth flow uses `xsrfutil.generate_token()` to create the `state` parameter (appengine.py:522 or django sample views.py:35).\n2. The token is HMAC-MD5 of `user_id:action_id:timestamp`.\n3. An attacker with knowledge of the secret key's entropy characteristics or future MD5 cryptanalytic advances could potentially forge tokens.\n4. A forged XSRF token would allow the attacker to bypass state validation in the OAuth callback (`_parse_state_value` at appengine.py:542-544 or `auth_return` at views.py:55), enabling CSRF-based OAuth flow hijacking.",
+      "evidence": [
+        "oauth2client/xsrfutil.py:55",
+        "oauth2client/appengine.py:522-524",
+        "samples/django_sample/plus/views.py:35-36"
+      ],
+      "remediation": "Explicitly specify SHA-256 as the digest algorithm:\n\n```python\nimport hashlib\ndigester = hmac.new(key.encode(), digestmod=hashlib.sha256)\n```\n\nAlso note: Python 3.8+ will raise a deprecation warning (and Python 3.11+ will error) when `hmac.new()` is called without `digestmod`, so this is also a forward-compatibility issue.",
+      "poc_video_notes": "PoC video not feasible — this is a cryptographic weakness rather than a directly exploitable vulnerability."
+    },
+    {
+      "severity": "medium",
+      "location": "samples/django_sample/settings.py:52, samples/searchforshopping/*.py, samples/translate/main.py, samples/customsearch/main.py, nosetests/test_translate.py:7",
+      "description": "**Hardcoded secrets and API keys committed to repository** — The Django sample contains a hardcoded `SECRET_KEY` on line 52 of `settings.py`. Multiple sample files and a test file contain hardcoded Google API keys (prefixed `AIza...`). If these samples are used as templates for production deployments (a common pattern), the hardcoded secrets will be exposed.",
+      "impact": "The Django `SECRET_KEY` is used for session signing, CSRF tokens, and XSRF state validation in the OAuth flow. If a production deployment uses this committed key, an attacker can forge sessions, bypass CSRF protection, and hijack OAuth flows. The committed API keys (`AIzaSyACZJW4JwcWwz5taR2gjIMNQrtgDLfILPc`, `AIzaSyDRRpR3GS1F1_jKNNM9HCNd2wJQyPG3oN0`, `AIzaSyCP0aaTt8Rh6pTe8GmhpVPdZWFlq-diA7Y`) could be abused for quota theft or unauthorized API access if still active.",
+      "verified": true,
+      "attack_path": "1. Attacker reads the public repository and extracts the `SECRET_KEY` from `samples/django_sample/settings.py:52`.\n2. If a production deployment was bootstrapped from this sample without changing the key, the attacker can use it to forge Django session cookies (via `django.core.signing`).\n3. With a forged session, the attacker can authenticate as any user, access stored OAuth credentials, and act on behalf of those users against Google APIs.\n4. Separately, the committed API keys can be used directly for quota abuse against Google APIs.",
+      "evidence": [
+        "samples/django_sample/settings.py:52",
+        "samples/searchforshopping/basic.py:14",
+        "samples/translate/main.py:34",
+        "samples/customsearch/main.py:35",
+        "nosetests/test_translate.py:7"
+      ],
+      "remediation": "1. Replace the hardcoded `SECRET_KEY` with environment variable lookup:\n```python\nSECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', '')\nif not SECRET_KEY:\n    raise ValueError('DJANGO_SECRET_KEY environment variable must be set')\n```\n2. Replace hardcoded API keys with environment variables or configuration files excluded via `.gitignore`.\n3. Rotate all committed API keys — assume they are compromised.\n4. Add a `.gitignore` entry or pre-commit hook to prevent future secret commits.",
+      "poc_video_notes": "PoC video not feasible — this is a configuration/secrets management issue."
+    }
+  ]
+}
